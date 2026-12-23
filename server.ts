@@ -3,13 +3,73 @@ import path from 'path';
 import { createServer as createViteServer } from 'vite';
 import { GoogleGenAI } from '@google/genai';
 import dotenv from 'dotenv';
+import { neon } from '@neondatabase/serverless';
 
-dotenv.config();
+dotenv.config({ path: ['.env.development.local', '.env'], quiet: true });
 
 const app = express();
 const PORT = 3000;
 
 app.use(express.json());
+
+const sql = neon(process.env.DATABASE_URL!);
+
+app.get('/api/readings', async (_req, res) => {
+  try {
+    const rows = await sql`SELECT id, device_id, voltage_v, current_a, power_w, energy_kwh, frequency_hz, power_factor, created_at FROM readings WHERE device_id = 'esp32-01' ORDER BY created_at DESC LIMIT 100`;
+    res.json(rows);
+  } catch (error) {
+    console.error('Failed to fetch readings:', error);
+    res.status(503).json({ error: 'Readings are temporarily unavailable.' });
+  }
+});
+
+app.post('/api/readings', async (req, res) => {
+  if (!process.env.DEVICE_API_KEY || req.get('x-api-key') !== process.env.DEVICE_API_KEY) {
+    return res.status(401).json({ error: 'unauthorized' });
+  }
+  const { device_id = 'esp32-01', voltage_v, current_a, power_w, energy_kwh, frequency_hz, power_factor } = req.body ?? {};
+  const metrics = [voltage_v, current_a, power_w, energy_kwh, frequency_hz, power_factor];
+  if (device_id !== 'esp32-01' || metrics.some(value => typeof value !== 'number' || !Number.isFinite(value) || value < 0)) {
+    return res.status(400).json({ error: 'Invalid sensor payload.' });
+  }
+  try {
+    await sql`INSERT INTO readings (device_id, voltage_v, current_a, power_w, energy_kwh, frequency_hz, power_factor)
+      VALUES (${device_id}, ${voltage_v}, ${current_a}, ${power_w}, ${energy_kwh}, ${frequency_hz}, ${power_factor})`;
+    res.json({ ok: true });
+  } catch (error) {
+    console.error('Failed to store reading:', error);
+    res.status(503).json({ error: 'Reading could not be stored.' });
+  }
+});
+
+app.get('/api/command', async (req, res) => {
+  const device = req.query.device ?? 'esp32-01';
+  if (device !== 'esp32-01') return res.status(400).json({ error: 'Unknown device.' });
+  try {
+    const rows = await sql`SELECT relay1, relay2 FROM device_state WHERE device_id = ${device}`;
+    res.json(rows[0] ?? { relay1: false, relay2: false });
+  } catch (error) {
+    console.error('Failed to fetch relay state:', error);
+    res.status(503).json({ error: 'Relay state is temporarily unavailable.' });
+  }
+});
+
+app.post('/api/command', async (req, res) => {
+  const { device_id = 'esp32-01', relay1, relay2 } = req.body ?? {};
+  if (device_id !== 'esp32-01' || typeof relay1 !== 'boolean' || typeof relay2 !== 'boolean') {
+    return res.status(400).json({ error: 'Invalid relay command.' });
+  }
+  try {
+    await sql`INSERT INTO device_state (device_id, relay1, relay2)
+      VALUES (${device_id}, ${relay1}, ${relay2})
+      ON CONFLICT (device_id) DO UPDATE SET relay1 = ${relay1}, relay2 = ${relay2}`;
+    res.json({ ok: true });
+  } catch (error) {
+    console.error('Failed to update relay state:', error);
+    res.status(503).json({ error: 'Relay command could not be saved.' });
+  }
+});
 
 // Lazy-initialize Gemini AI client only when needed
 let aiClient: GoogleGenAI | null = null;
@@ -103,10 +163,8 @@ async function startServer() {
       server: {
         middlewareMode: true,
         // Hosted previews proxy HTTP but do not expose Vite's HMR WebSocket.
-        // Disable HMR here as well as in vite.config.ts because this custom
-        // middleware server supplies its own Vite configuration object.
+        // Keep filesystem watching enabled so hard reloads still serve updated modules.
         hmr: false,
-        watch: null,
       },
       appType: 'spa',
     });
